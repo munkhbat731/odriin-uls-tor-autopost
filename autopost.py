@@ -1,7 +1,10 @@
 import hashlib
+import html
 import json
 import os
 import re
+import time
+from calendar import timegm
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 import feedparser
@@ -10,6 +13,7 @@ import requests
 FB_PAGE_ID = os.environ["FB_PAGE_ID"]
 FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"]
 DAILY_POST_LIMIT = int(os.environ.get("DAILY_POST_LIMIT", "4"))
+MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "2"))
 
 TARGET_SOURCES = [
     {"name": "iKon.mn", "base": "https://ikon.mn", "rss": ["https://ikon.mn/rss", "https://ikon.mn/rss/politics"]},
@@ -54,7 +58,38 @@ def normalize_text(text: str) -> str:
 
 
 def clean_html(text: str) -> str:
-    return re.sub(r"<[^>]+>", "", text or "").strip()
+    unquoted = html.unescape(text or "")
+    no_tags = re.sub(r"<[^>]+>", " ", unquoted)
+    return re.sub(r"\s+", " ", no_tags).strip()
+
+
+def smart_excerpt(text: str, limit: int = 240) -> str:
+    cleaned = clean_html(text)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit].rsplit(" ", 1)[0].strip()
+    return (cut or cleaned[:limit].strip()) + "..."
+
+
+def entry_timestamp(entry) -> float | None:
+    for attr in ("published_parsed", "updated_parsed", "created_parsed"):
+        parsed_time = getattr(entry, attr, None)
+        if parsed_time:
+            try:
+                return float(timegm(parsed_time))
+            except Exception:
+                pass
+    return None
+
+
+def is_within_last_hours(ts: float | None, hours: float = MAX_AGE_HOURS) -> bool:
+    # Огнооны мэдээлэлгүй RSS entry байвал хуучин мэдээ оруулахгүйн тулд алгасна
+    if ts is None:
+        return False
+    age_seconds = time.time() - ts
+    return 0 <= age_seconds <= hours * 3600
 
 
 def is_domestic_politics(title: str, summary: str) -> bool:
@@ -137,17 +172,21 @@ def fetch_from_rss(rss_urls: list[str], base_url: str) -> list[dict]:
             parsed = feedparser.parse(resp.text)
             if not parsed.entries:
                 continue
-            for entry in parsed.entries[:25]:
+            for entry in parsed.entries[:30]:
+                ts = entry_timestamp(entry)
+                if not is_within_last_hours(ts, MAX_AGE_HOURS):
+                    continue
                 title = clean_html(entry.get("title", ""))
-                summary = clean_html(entry.get("summary", entry.get("description", "")))
+                summary = smart_excerpt(entry.get("summary", entry.get("description", "")), 240)
                 link = (entry.get("link") or "").strip()
                 image_url = extract_image_from_entry(entry, base_url)
                 if title and link:
                     found.append({
                         "title": title,
-                        "summary": summary[:260].strip(),
+                        "summary": summary,
                         "link": link,
                         "image_url": image_url,
+                        "ts": ts,
                     })
             if found:
                 break
@@ -164,14 +203,14 @@ def fetch_from_html_links(base_url: str) -> list[dict]:
         if resp.status_code != 200:
             return []
         for href, raw_text in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', resp.text, flags=re.I | re.S):
-            text = clean_html(re.sub(r"\s+", " ", raw_text))
+            text = clean_html(raw_text)
             if len(text) < 18 or len(text) > 180:
                 continue
             full_url = urljoin(base_url, href)
             if not full_url.startswith(base_url) or full_url in seen_local:
                 continue
             seen_local.add(full_url)
-            found.append({"title": text, "summary": "", "link": full_url, "image_url": ""})
+            found.append({"title": text, "summary": "", "link": full_url, "image_url": "", "ts": None})
             if len(found) >= 35:
                 break
     except Exception:
@@ -186,7 +225,7 @@ def collect_items() -> list[dict]:
     for src in TARGET_SOURCES:
         entries = fetch_from_rss(src["rss"], src["base"])
         if not entries:
-            entries = fetch_from_html_links(src["base"])
+            entries = [e for e in fetch_from_html_links(src["base"]) if e.get("ts") is not None]
 
         for entry in entries:
             title = entry["title"]
@@ -205,12 +244,13 @@ def collect_items() -> list[dict]:
                 "image_url": entry.get("image_url", ""),
                 "source": src["name"],
                 "cluster": cluster,
+                "ts": entry.get("ts") or 0.0,
             })
 
     for item in raw_items:
         item["viral_score"] = len(cluster_sources.get(item["cluster"], {item["source"]}))
 
-    raw_items.sort(key=lambda x: x["viral_score"], reverse=True)
+    raw_items.sort(key=lambda x: (x["viral_score"], x["ts"]), reverse=True)
     return raw_items
 
 
@@ -221,7 +261,7 @@ def build_post_message(item: dict) -> str:
         f"📌 {item['title']}",
     ]
     if item["summary"]:
-        lines.extend(["", item["summary"] + ("..." if len(item["summary"]) >= 260 else "")])
+        lines.extend(["", item["summary"]])
     lines.extend([
         "",
         f"Эх сурвалж: {item['source']}",
